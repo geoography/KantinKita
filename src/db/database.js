@@ -42,6 +42,18 @@ function normalizeProduct(row) {
   }
 }
 
+function normalizeDailyLog(row) {
+  if (!row) return null
+  return {
+    date: row.date,
+    is_school_day: Boolean(row.is_school_day),
+    incoming: Array.isArray(row.incoming) ? row.incoming : [],
+    end_of_day_stock: Array.isArray(row.end_of_day_stock) ? row.end_of_day_stock : [],
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  }
+}
+
 // ─── app_settings ──────────────────────────────────────────────────────────
 
 export async function getSettings() {
@@ -225,4 +237,145 @@ export async function deactivateProduct(id) {
     .eq('id', id)
 
   throwIfError(error, 'menonaktifkan produk')
+}
+
+// ─── daily_logs ────────────────────────────────────────────────────────────
+
+export async function getDailyLog(date) {
+  const sb = requireSupabase()
+  const { data, error } = await sb
+    .from('daily_logs')
+    .select('*')
+    .eq('date', date)
+    .maybeSingle()
+
+  throwIfError(error, 'memuat catatan harian')
+  return normalizeDailyLog(data)
+}
+
+export async function getAllDailyLogs() {
+  const sb = requireSupabase()
+  const { data, error } = await sb
+    .from('daily_logs')
+    .select('*')
+    .order('date', { ascending: true })
+
+  throwIfError(error, 'memuat semua catatan harian')
+  return (data || []).map(normalizeDailyLog)
+}
+
+export async function getDailyLogRange(startDate, endDate) {
+  const sb = requireSupabase()
+  const { data, error } = await sb
+    .from('daily_logs')
+    .select('*')
+    .gte('date', startDate)
+    .lte('date', endDate)
+    .order('date', { ascending: true })
+
+  throwIfError(error, 'memuat catatan harian dalam rentang tanggal')
+  return (data || []).map(normalizeDailyLog)
+}
+
+export async function saveDailyLog(log) {
+  const sb = requireSupabase()
+  const now = new Date().toISOString()
+  const payload = {
+    date: log.date,
+    is_school_day: Boolean(log.is_school_day),
+    incoming: log.incoming || [],
+    end_of_day_stock: log.end_of_day_stock || [],
+    created_at: log.created_at || now,
+    updated_at: now,
+  }
+
+  const { data, error } = await sb
+    .from('daily_logs')
+    .upsert(payload, { onConflict: 'date' })
+    .select()
+    .single()
+
+  throwIfError(error, 'menyimpan catatan harian')
+  return normalizeDailyLog(data)
+}
+
+// ─── Perhitungan stok awal ─────────────────────────────────────────────────
+
+export function computeOpeningStockFromLogs(productId, initialStock, priorLogsDesc) {
+  if (!priorLogsDesc || priorLogsDesc.length === 0) {
+    return { opening_stock: initialStock, warning: null }
+  }
+
+  const yesterday = priorLogsDesc[0]
+  const yesterdayEntry = yesterday.end_of_day_stock?.find(
+    e => e.product_id === productId
+  )
+
+  if (yesterdayEntry?.is_filled) {
+    return { opening_stock: yesterdayEntry.remaining_stock, warning: null }
+  }
+
+  for (const log of priorLogsDesc) {
+    const entry = log.end_of_day_stock?.find(
+      e => e.product_id === productId && e.is_filled
+    )
+    if (entry) {
+      return {
+        opening_stock: entry.remaining_stock,
+        warning: `Stok awal dihitung dari catatan terakhir yang tersedia (${log.date}).`,
+      }
+    }
+  }
+
+  return { opening_stock: initialStock, warning: null }
+}
+
+export async function computeOpeningStocksForDate(products, date) {
+  const sb = requireSupabase()
+  const { data, error } = await sb
+    .from('daily_logs')
+    .select('date, end_of_day_stock')
+    .lt('date', date)
+    .order('date', { ascending: false })
+
+  throwIfError(error, 'memuat stok hari sebelumnya')
+  const priorLogsDesc = data || []
+
+  const result = {}
+  for (const p of products) {
+    result[p.id] = computeOpeningStockFromLogs(p.id, p.initial_stock, priorLogsDesc)
+  }
+  return result
+}
+
+export async function computeOpeningStock(productId, date, initialStock) {
+  const sb = requireSupabase()
+  const { data, error } = await sb
+    .from('daily_logs')
+    .select('date, end_of_day_stock')
+    .lt('date', date)
+    .order('date', { ascending: false })
+
+  throwIfError(error, 'memuat stok hari sebelumnya')
+  return computeOpeningStockFromLogs(productId, initialStock, data || [])
+}
+
+export async function getLastFilledStock(productId, beforeDate) {
+  const sb = requireSupabase()
+  const { data, error } = await sb
+    .from('daily_logs')
+    .select('date, end_of_day_stock')
+    .lt('date', beforeDate)
+    .order('date', { ascending: false })
+
+  throwIfError(error, 'mencari stok terakhir yang diisi')
+  for (const log of data || []) {
+    const entry = log.end_of_day_stock?.find(
+      e => e.product_id === productId && e.is_filled
+    )
+    if (entry) {
+      return { date: log.date, remaining_stock: entry.remaining_stock }
+    }
+  }
+  return null
 }
